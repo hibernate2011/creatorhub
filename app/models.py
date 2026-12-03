@@ -440,6 +440,7 @@ class CommentAnalysis(SQLModel, table=True):
     ai_reply: str = ""
     reply_status: str = Field(default="", index=True)
     reply_started_at: Optional[datetime] = None
+    reply_is_dm: bool = False  # Public-comment drafts from older versions cannot be reused as private messages.
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 

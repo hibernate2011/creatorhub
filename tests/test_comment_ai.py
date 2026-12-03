@@ -102,15 +102,15 @@ class CommentAITests(unittest.TestCase):
         with db.get_session() as session:
             self.assertIn("open.feishu.cn", ai.settings(session)["destinations"][0]["webhook"])
 
-    def test_reply_setting_defaults_off_and_requires_key(self):
+    def test_dm_setting_defaults_off_and_requires_key(self):
         self.assertFalse(self.save()["generate_reply"])
         self.config.update(generate_reply=True, auto_analyze=False, api_key="")
-        with self.assertRaisesRegex(HTTPException, "AI 建议回复"):
+        with self.assertRaisesRegex(HTTPException, "AI 私信"):
             self.save()
         with db.get_session() as session:
             self.assertFalse(ai.settings(session)["generate_reply"])
 
-    def test_reply_batch_only_includes_currently_eligible_comments_and_reuses_across_channels(self):
+    def test_dm_batch_only_includes_currently_eligible_comments_and_reuses_across_channels(self):
         self.config.update(generate_reply=True, auto_forward=False)
         self.config["destinations"].append({**self.config["destinations"][0], "id": "appointments",
                                             "name": "预约群"})
@@ -122,29 +122,36 @@ class CommentAITests(unittest.TestCase):
         self.analyze_all()
         self.assertEqual(asyncio.run(ai.forward(ai.SelectionIn(ids=[first_id, second_id, below_id])))["queued"], 6)
         with db.get_session() as session:
+            legacy = session.get(CommentAnalysis, first)
+            legacy.ai_reply = "可以在评论区聊聊装修需求。"
+            legacy.reply_status = "done"
             session.get(CommentAnalysis, below).confidence = .6
             session.get(CommentRecord, second_id).ip_label = "上海"
             session.add(ContentRecord(platform="douyin", target_id=0, aweme_id="w1", desc="旧房局部翻新与上门量房"))
             session.commit()
-        replies = {first: "周六可以先核一下安排。你是想先量房，还是已经有要翻新的位置了？",
-                   second: "可以先聊厨房，你主要是台面放不下，还是柜子里拿东西不顺手？"}
+        drafts = {first: "看到你问周六能不能上门。你是想先量房，还是已经有要翻新的地方了？",
+                  second: "看到你问厨房能不能先做，你更想腾出台面，还是解决柜子不好拿东西的问题？"}
         requests = []
 
         def handler(request):
-            self.assertEqual(str(request.url), ai.REPLY_ENDPOINT)
+            self.assertEqual(str(request.url), ai.DM_ENDPOINT)
             self.assertEqual(request.headers["Authorization"], "Bearer test-openrouter-key")
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "google/gemini-3.8-flash")
             self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+            prompt = payload["messages"][0]["content"]
+            self.assertIn("一对一的首次私信", prompt)
+            self.assertIn("每条一到两句", prompt)
+            self.assertIn(f"每条私信最多 {ai.MAX_DM_LENGTH} 个字符", prompt)
             comments = {item["id"]: item for item in json.loads(payload["messages"][1]["content"])["comments"]}
             requests.append(comments)
-            self.assertEqual(set(comments), set(replies))
+            self.assertEqual(set(comments), set(drafts))
             self.assertEqual(comments[first], {"id": first, "platform": "douyin", "work_title": "装修服务",
                 "work_description": "旧房局部翻新与上门量房", "comment": "周六能上门吗？", "nickname": "小林",
                 "region": "杭州"})
             self.assertEqual(comments[second]["region"], "上海")
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
-                "replies": [{"id": key, "reply": replies[key]} for key in (second, first)]}, ensure_ascii=False)}}]})
+                "private_messages": [{"id": key, "text": drafts[key]} for key in (second, first)]}, ensure_ascii=False)}}]})
 
         async def drain():
             while await ai.process_delivery():
@@ -154,16 +161,16 @@ class CommentAITests(unittest.TestCase):
             asyncio.run(drain())
         self.assertEqual(len(requests), 1)
         self.assertEqual(send.await_count, 4)
-        for reply in replies.values():
-            self.assertEqual(sum(f"AI 建议回复：{reply}" in call.args[3] for call in send.await_args_list), 2)
+        for draft in drafts.values():
+            self.assertEqual(sum(f"AI 私信：{draft}" in call.args[3] for call in send.await_args_list), 2)
         with db.get_session() as session:
             for delivery in session.exec(select(CommentLeadDelivery).where(CommentLeadDelivery.status == "sent")):
-                self.assertEqual(json.loads(delivery.message_json)["ai_reply"], replies[delivery.analysis_id])
+                self.assertEqual(json.loads(delivery.message_json)["ai_dm"], drafts[delivery.analysis_id])
             for key in (below, not_selected):
                 self.assertEqual(session.get(CommentAnalysis, key).reply_status, "")
-        self.assertEqual(ai.list_deliveries("douyin")["items"][0]["ai_reply"], replies[first])
+        self.assertEqual(ai.list_deliveries("douyin")["items"][0]["ai_dm"], drafts[first])
 
-    def test_partial_reply_batch_and_interrupted_reply_do_not_block_delivery(self):
+    def test_invalid_and_interrupted_dm_drafts_do_not_block_delivery(self):
         self.config["generate_reply"] = True
         self.save()
         _, first = self.add(comment_id="1")
@@ -173,16 +180,18 @@ class CommentAITests(unittest.TestCase):
         self.analyze_all()
         with db.get_session() as session:
             row = session.get(CommentAnalysis, interrupted)
+            row.reply_is_dm = True
             row.reply_status = "processing"
             row.reply_started_at = datetime.utcnow() - timedelta(minutes=10)
             session.commit()
-        reply = "我先帮你理一下，你想预约看现场还是先了解流程？"
+        draft = "看到你问怎么预约。你想约个时间看现场，还是先了解一下流程？"
 
         async def handler(request):
             await asyncio.sleep(.01)
-            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"replies": [
-                {"id": first, "reply": reply}, {"id": second, "reply": "先看看你哪天方便？"},
-                {"id": second, "reply": "你想先了解哪一项？"}, {"id": "another-comment", "reply": "无关回复"},
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"private_messages": [
+                {"id": first, "text": draft}, {"id": second, "text": "先看看你哪天方便？"},
+                {"id": second, "text": "你想先了解哪一项？"}, {"id": "another-comment", "text": "无关私信"},
+                {"id": third, "text": "太" * (ai.MAX_DM_LENGTH + 1)},
             ]}, ensure_ascii=False)}}]})
 
         async def drain():
@@ -195,7 +204,8 @@ class CommentAITests(unittest.TestCase):
             asyncio.run(drain())
         self.assertEqual(client.call_count, 1)
         self.assertEqual(send.await_count, 4)
-        self.assertEqual(sum(f"AI 建议回复：{reply}" in call.args[3] for call in send.await_args_list), 1)
+        self.assertEqual(sum("AI 私信：" in call.args[3] for call in send.await_args_list), 1)
+        self.assertIn(f"AI 私信：{draft}", "\n".join(call.args[3] for call in send.await_args_list))
         with db.get_session() as session:
             self.assertEqual(session.get(CommentAnalysis, first).reply_status, "done")
             for key in (second, third, interrupted):
@@ -1036,6 +1046,8 @@ class CommentAITests(unittest.TestCase):
 
     def test_existing_database_migration_preserves_comment(self):
         from sqlalchemy import text, inspect
+        self.config["generate_reply"] = True
+        self.save()
         row_id, key = self.add()
         self.analyze_all(.81)
         with db._engine.begin() as connection:
@@ -1044,10 +1056,8 @@ class CommentAITests(unittest.TestCase):
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN excluded_by_model"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN exclude_keywords"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN ip_label"))
-            connection.execute(text("DROP INDEX ix_commentanalysis_reply_status"))
-            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN ai_reply"))
-            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_status"))
-            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_started_at"))
+            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_is_dm"))
+            connection.execute(text("UPDATE commentanalysis SET ai_reply = '欢迎在评论区留言', reply_status = 'done'"))
         db._engine.dispose()
         db.init_db(str(Path(self.tmp.name) / "test.db"))
         self.assertIn("work_title", {c["name"] for c in inspect(db._engine).get_columns("commentrecord")})
@@ -1055,11 +1065,14 @@ class CommentAITests(unittest.TestCase):
             analysis = session.get(CommentAnalysis, key)
             self.assertEqual((analysis.confidence, analysis.exclude_keywords, analysis.is_excluded), (.81, "[]", False))
             self.assertEqual(analysis.ip_label, "")
-            self.assertEqual((analysis.ai_reply, analysis.reply_status, analysis.reply_started_at), ("", "", None))
+            self.assertEqual((analysis.ai_reply, analysis.reply_status, analysis.reply_is_dm),
+                             ("欢迎在评论区留言", "done", False))
+            self.assertTrue(ai.settings(session)["generate_reply"])
         with db.get_session() as session:
             row = session.get(CommentRecord, row_id)
             self.assertEqual(row.text, "多少钱？想预约")
             self.assertEqual(row.work_title, "")
+        self.add(comment_id="after-upgrade")
 
     def test_provider_error_is_redacted_and_requires_explicit_retry(self):
         _, key = self.add()

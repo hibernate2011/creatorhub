@@ -24,9 +24,9 @@ def test_comment_ai_settings_selection_and_forward(ui, width, height):
     dialog.get_by_role("textbox", name="OpenRouter API Key").fill("fixture-key")
     dialog.get_by_role("checkbox", name="抓取新评论后自动分析").check()
     dialog.get_by_role("checkbox", name="分析完成后按各目标阈值自动转发").check()
-    reply_setting = dialog.get_by_role("checkbox", name="推送时附上 AI 建议回复")
-    expect(reply_setting).not_to_be_checked()
-    reply_setting.check()
+    dm_setting = dialog.get_by_role("checkbox", name="推送时附上 AI 私信")
+    expect(dm_setting).not_to_be_checked()
+    dm_setting.check()
     dialog.get_by_role("group", name="默认提示词 · v1").get_by_role(
         "textbox", name="排除的业务或行业关键词").fill("二手车")
     dialog.get_by_role("button", name="添加领域提示词").click()
@@ -67,7 +67,7 @@ def test_comment_ai_settings_selection_and_forward(ui, width, height):
 
     page.get_by_role("button", name="AI 潜客分析配置", exact=True).click()
     expect(dialog.get_by_role("textbox", name="OpenRouter API Key")).to_have_value("********")
-    expect(reply_setting).to_be_checked()
+    expect(dm_setting).to_be_checked()
     expect(dialog.get_by_role("group", name="默认提示词 · v2").get_by_role(
         "textbox", name="排除的业务或行业关键词")).to_have_value("二手车")
     expect(dialog.get_by_role("group", name="自定义提示词 · v2").get_by_role(
@@ -102,7 +102,7 @@ def test_comment_ai_settings_selection_and_forward(ui, width, height):
     expect(history).to_be_visible()
     for text in ("请问怎么预约？", "示例客户", "北京", "91.0%", "装修 / 咨询", "2026-11-20 14:00:00"):
         expect(history).to_contain_text(text)
-    expect(history).to_contain_text("AI 建议回复：可以先聊一下，你是想约量房，还是先看看装修流程？")
+    expect(history).to_contain_text("AI 私信：看到你问怎么预约，你是想约量房，还是先聊聊要翻新的地方？")
     expect(history.locator("tbody tr")).to_have_count(1)
     expect(history.locator('td[data-label="渠道"] .meta-chip')).to_have_text(["销售群", "预约群"])
     expect(history.get_by_role("link", name="装修流程介绍")).to_have_attribute(
@@ -116,6 +116,7 @@ def test_comment_ai_settings_selection_and_forward(ui, width, height):
     expect(history.get_by_role("columnheader", name="平台", exact=True, include_hidden=True)).to_have_count(0)
     page.locator("#comment-delivery-next").click()
     expect(history).to_contain_text("第二页推送")
+    expect(history).to_contain_text("AI 建议回复：欢迎在评论区补充你的需求。")
     page.locator("#comment-delivery-group").locator("xpath=ancestor::details").locator("summary").click()
     export = page.get_by_role("button", name="导出推送记录 Excel")
     with page.expect_download() as download:

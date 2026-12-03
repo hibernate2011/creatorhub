@@ -66,11 +66,12 @@
         confidence: '91.0%', group_name: '装修', tags: ['咨询'], group_tags: '装修 / 咨询',
         user_nickname: '示例客户', ip_label: '北京',
         text: '请问怎么预约？', comment_time: '2026-11-20 14:00:00', work_title: '装修流程介绍',
-        ai_reply: config?.generate_reply ? '可以先聊一下，你是想约量房，还是先看看装修流程？' : '',
+        ai_dm: config?.generate_reply ? '看到你问怎么预约，你是想约量房，还是先聊聊要翻新的地方？' : '',
         work_url: 'https://www.douyin.com/video/1234', user_profile_url: 'https://www.douyin.com/user/example',
         destination_names: ['销售群', '预约群'], sent_at: '2026-11-20T06:30:00+00:00',
       })) : [];
-      if (rows.length) rows.push({...rows[0], text: '第二页推送', ip_label: '上海', confidence: '80.0%'});
+      if (rows.length) rows.push({...rows[0], text: '第二页推送', ip_label: '上海', confidence: '80.0%',
+        ai_dm: '', ai_reply: '欢迎在评论区补充你的需求。'});
       const matches = rows.filter(row =>
         (!params.has('group_name') || row.group_name === params.get('group_name')) &&
         (!params.has('tag') || row.tags.includes(params.get('tag'))) &&

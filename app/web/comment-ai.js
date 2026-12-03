@@ -19,11 +19,13 @@ function commentDeliveryRow(row) {
   const profile = commentDeliveryLink(row.user_profile_url, nickname);
   const work = commentDeliveryLink(row.work_url, row.work_title || "打开作品");
   const channels = (row.destination_names || []).map(name => `<span class="meta-chip tag">${esc(name)}</span>`).join("");
+  const draft = row.ai_dm || row.ai_reply;
+  const draftLabel = row.ai_dm ? "AI 私信" : "AI 建议回复";
   return `<tr>
     <td class="watch-record-main" data-label="评论">
       <div class="watch-record-text">${esc(row.text || "（空评论）")}</div>
       <div class="content-published-time">评论时间 ${esc(row.comment_time || "—")}</div>
-      ${row.ai_reply ? `<div class="watch-record-text"><strong>AI 建议回复：</strong>${esc(row.ai_reply)}</div>` : ""}
+      ${draft ? `<div class="watch-record-text"><strong>${draftLabel}：</strong>${esc(draft)}</div>` : ""}
     </td>
     <td data-label="用户"><div class="comment-record-nickname">${profile || esc(nickname)}</div>
       ${row.ip_label ? `<div class="comment-record-region">地区 ${esc(row.ip_label)}</div>` : ""}
@@ -246,7 +248,7 @@ function commentAIReadSettings() {
       work_ids: commentAISplit(field('work_ids')?.value || ''), groups: commentAISplit(field('groups')?.value || '')};
   });
   return {api_key: $('cai-key').value.trim(), auto_analyze: $('cai-auto').checked,
-    auto_forward: $('cai-forward').checked, generate_reply: $('cai-generate-reply').checked,
+    auto_forward: $('cai-forward').checked, generate_reply: $('cai-generate-dm').checked,
     batch_size: Number($('cai-batch').value), prompts,
     destinations: commentAIReadDestinations()};
 }
@@ -274,8 +276,8 @@ async function openCommentAISettings() {
       ${commentAIField('OpenRouter API Key', `<input id="cai-key" type="password" autocomplete="new-password" value="${esc(config.api_key)}">`)}
       <label style="display:block;margin:10px 0"><input id="cai-auto" type="checkbox" ${config.auto_analyze ? 'checked' : ''}>抓取新评论后自动分析</label>
       <label style="display:block;margin:10px 0"><input id="cai-forward" type="checkbox" ${config.auto_forward ? 'checked' : ''}>分析完成后按各目标阈值自动转发</label>
-      <label style="display:block;margin:10px 0"><input id="cai-generate-reply" type="checkbox" aria-describedby="cai-reply-help" ${config.generate_reply ? 'checked' : ''}>推送时附上 AI 建议回复</label>
-      <p id="cai-reply-help" class="field-help">Gemini 3.8 Flash 批量使用待推送评论的作品信息、评论、昵称和地区拟写回复，随群消息发送。生成失败时仍推送线索。</p>
+      <label style="display:block;margin:10px 0"><input id="cai-generate-dm" type="checkbox" aria-describedby="cai-dm-help" ${config.generate_reply ? 'checked' : ''}>推送时附上 AI 私信</label>
+      <p id="cai-dm-help" class="field-help">Gemini 3.8 Flash 结合作品和评论等信息，批量拟写一两句获客私信，随群消息推送供人工跟进。生成失败时仍推送线索。</p>
       ${commentAIField('同一提示词每批最多评论数（1–500）', `<input id="cai-batch" type="number" min="1" max="500" value="${config.batch_size}">`)}
       <p class="mut">提示词匹配顺序：作品 ID → 指定监控任务 → 分组 → 默认。同级规则优先使用列表中靠前的规则。修改会创建新版本，仅影响之后入队的评论。</p>
       <div id="cai-prompts"></div><button class="ghost sm wb-secondary-action" type="button" onclick="commentAIAddPrompt()">${ic("i-plus")}添加领域提示词</button>
