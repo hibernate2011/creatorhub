@@ -102,6 +102,106 @@ class CommentAITests(unittest.TestCase):
         with db.get_session() as session:
             self.assertIn("open.feishu.cn", ai.settings(session)["destinations"][0]["webhook"])
 
+    def test_reply_setting_defaults_off_and_requires_key(self):
+        self.assertFalse(self.save()["generate_reply"])
+        self.config.update(generate_reply=True, auto_analyze=False, api_key="")
+        with self.assertRaisesRegex(HTTPException, "AI 建议回复"):
+            self.save()
+        with db.get_session() as session:
+            self.assertFalse(ai.settings(session)["generate_reply"])
+
+    def test_reply_batch_only_includes_currently_eligible_comments_and_reuses_across_channels(self):
+        self.config.update(generate_reply=True, auto_forward=False)
+        self.config["destinations"].append({**self.config["destinations"][0], "id": "appointments",
+                                            "name": "预约群"})
+        self.assertTrue(self.save()["generate_reply"])
+        first_id, first = self.add(comment_id="1", nickname="小林", ip_label="杭州", text="周六能上门吗？")
+        second_id, second = self.add(comment_id="2", platform="xhs", title="全屋收纳", text="能先做厨房吗？")
+        below_id, below = self.add(comment_id="3")
+        _, not_selected = self.add(comment_id="4")
+        self.analyze_all()
+        self.assertEqual(asyncio.run(ai.forward(ai.SelectionIn(ids=[first_id, second_id, below_id])))["queued"], 6)
+        with db.get_session() as session:
+            session.get(CommentAnalysis, below).confidence = .6
+            session.get(CommentRecord, second_id).ip_label = "上海"
+            session.add(ContentRecord(platform="douyin", target_id=0, aweme_id="w1", desc="旧房局部翻新与上门量房"))
+            session.commit()
+        replies = {first: "周六可以先核一下安排。你是想先量房，还是已经有要翻新的位置了？",
+                   second: "可以先聊厨房，你主要是台面放不下，还是柜子里拿东西不顺手？"}
+        requests = []
+
+        def handler(request):
+            self.assertEqual(str(request.url), ai.REPLY_ENDPOINT)
+            self.assertEqual(request.headers["Authorization"], "Bearer test-openrouter-key")
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "google/gemini-3.8-flash")
+            self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+            comments = {item["id"]: item for item in json.loads(payload["messages"][1]["content"])["comments"]}
+            requests.append(comments)
+            self.assertEqual(set(comments), set(replies))
+            self.assertEqual(comments[first], {"id": first, "platform": "douyin", "work_title": "装修服务",
+                "work_description": "旧房局部翻新与上门量房", "comment": "周六能上门吗？", "nickname": "小林",
+                "region": "杭州"})
+            self.assertEqual(comments[second]["region"], "上海")
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "replies": [{"id": key, "reply": replies[key]} for key in (second, first)]}, ensure_ascii=False)}}]})
+
+        async def drain():
+            while await ai.process_delivery():
+                pass
+
+        with self.client(handler), patch.object(ai, "send_one", AsyncMock(return_value=(True, "ok"))) as send:
+            asyncio.run(drain())
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(send.await_count, 4)
+        for reply in replies.values():
+            self.assertEqual(sum(f"AI 建议回复：{reply}" in call.args[3] for call in send.await_args_list), 2)
+        with db.get_session() as session:
+            for delivery in session.exec(select(CommentLeadDelivery).where(CommentLeadDelivery.status == "sent")):
+                self.assertEqual(json.loads(delivery.message_json)["ai_reply"], replies[delivery.analysis_id])
+            for key in (below, not_selected):
+                self.assertEqual(session.get(CommentAnalysis, key).reply_status, "")
+        self.assertEqual(ai.list_deliveries("douyin")["items"][0]["ai_reply"], replies[first])
+
+    def test_partial_reply_batch_and_interrupted_reply_do_not_block_delivery(self):
+        self.config["generate_reply"] = True
+        self.save()
+        _, first = self.add(comment_id="1")
+        _, second = self.add(comment_id="2")
+        _, third = self.add(comment_id="3")
+        _, interrupted = self.add(comment_id="4")
+        self.analyze_all()
+        with db.get_session() as session:
+            row = session.get(CommentAnalysis, interrupted)
+            row.reply_status = "processing"
+            row.reply_started_at = datetime.utcnow() - timedelta(minutes=10)
+            session.commit()
+        reply = "我先帮你理一下，你想预约看现场还是先了解流程？"
+
+        async def handler(request):
+            await asyncio.sleep(.01)
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"replies": [
+                {"id": first, "reply": reply}, {"id": second, "reply": "先看看你哪天方便？"},
+                {"id": second, "reply": "你想先了解哪一项？"}, {"id": "another-comment", "reply": "无关回复"},
+            ]}, ensure_ascii=False)}}]})
+
+        async def drain():
+            ai.recover_stale()
+            self.assertEqual(await asyncio.gather(ai.process_delivery(), ai.process_delivery()), [True, True])
+            while await ai.process_delivery():
+                pass
+
+        with self.client(handler) as client, patch.object(ai, "send_one", AsyncMock(return_value=(True, "ok"))) as send:
+            asyncio.run(drain())
+        self.assertEqual(client.call_count, 1)
+        self.assertEqual(send.await_count, 4)
+        self.assertEqual(sum(f"AI 建议回复：{reply}" in call.args[3] for call in send.await_args_list), 1)
+        with db.get_session() as session:
+            self.assertEqual(session.get(CommentAnalysis, first).reply_status, "done")
+            for key in (second, third, interrupted):
+                row = session.get(CommentAnalysis, key)
+                self.assertEqual((row.reply_status, row.ai_reply), ("failed", ""))
+
     def test_dedup_across_watches_and_after_deletion_and_platform_isolation(self):
         row_id, key = self.add(watch_id=1)
         _, other = self.add(watch_id=2)
@@ -944,6 +1044,10 @@ class CommentAITests(unittest.TestCase):
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN excluded_by_model"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN exclude_keywords"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN ip_label"))
+            connection.execute(text("DROP INDEX ix_commentanalysis_reply_status"))
+            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN ai_reply"))
+            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_status"))
+            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_started_at"))
         db._engine.dispose()
         db.init_db(str(Path(self.tmp.name) / "test.db"))
         self.assertIn("work_title", {c["name"] for c in inspect(db._engine).get_columns("commentrecord")})
@@ -951,6 +1055,7 @@ class CommentAITests(unittest.TestCase):
             analysis = session.get(CommentAnalysis, key)
             self.assertEqual((analysis.confidence, analysis.exclude_keywords, analysis.is_excluded), (.81, "[]", False))
             self.assertEqual(analysis.ip_label, "")
+            self.assertEqual((analysis.ai_reply, analysis.reply_status, analysis.reply_started_at), ("", "", None))
         with db.get_session() as session:
             row = session.get(CommentRecord, row_id)
             self.assertEqual(row.text, "多少钱？想预约")

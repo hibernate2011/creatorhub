@@ -437,6 +437,9 @@ class CommentAnalysis(SQLModel, table=True):
     excluded_by_model: bool = False
     error: str = ""
     request_id: str = ""
+    ai_reply: str = ""
+    reply_status: str = Field(default="", index=True)
+    reply_started_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
