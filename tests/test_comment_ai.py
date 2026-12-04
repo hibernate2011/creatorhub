@@ -129,8 +129,8 @@ class CommentAITests(unittest.TestCase):
             session.get(CommentRecord, second_id).ip_label = "上海"
             session.add(ContentRecord(platform="douyin", target_id=0, aweme_id="w1", desc="旧房局部翻新与上门量房"))
             session.commit()
-        drafts = {first: "看到你问周六能不能上门。你是想先量房，还是已经有要翻新的地方了？",
-                  second: "看到你问厨房能不能先做，你更想腾出台面，还是解决柜子不好拿东西的问题？"}
+        drafts = {first: "您好，如果家里还打算翻新，可以先从最影响日常使用的房间改起，施工也好安排。您最想先改哪里？",
+                  second: "你好，厨房可以按使用频率分区，常用的留在手边，给备菜腾点位置。你家哪块台面最挤？"}
         requests = []
 
         def handler(request):
@@ -141,6 +141,10 @@ class CommentAITests(unittest.TestCase):
             self.assertTrue(payload["response_format"]["json_schema"]["strict"])
             prompt = payload["messages"][0]["content"]
             self.assertIn("一对一的首次私信", prompt)
+            self.assertIn("开头先打招呼", prompt)
+            self.assertIn("一个可讨论的解决方向和它对客户的用处", prompt)
+            self.assertIn("客服不承诺即时交付", prompt)
+            self.assertIn("不复述旧问题", prompt)
             self.assertIn("每条一到两句", prompt)
             self.assertIn(f"每条私信最多 {ai.MAX_DM_LENGTH} 个字符", prompt)
             comments = {item["id"]: item for item in json.loads(payload["messages"][1]["content"])["comments"]}
@@ -184,7 +188,7 @@ class CommentAITests(unittest.TestCase):
             row.reply_status = "processing"
             row.reply_started_at = datetime.utcnow() - timedelta(minutes=10)
             session.commit()
-        draft = "看到你问怎么预约。你想约个时间看现场，还是先了解一下流程？"
+        draft = "您好，如果还打算翻新，局部改造可以先处理最不顺手的地方。您家现在最想改的是哪一块？"
 
         async def handler(request):
             await asyncio.sleep(.01)

@@ -66,7 +66,7 @@
         confidence: '91.0%', group_name: '装修', tags: ['咨询'], group_tags: '装修 / 咨询',
         user_nickname: '示例客户', ip_label: '北京',
         text: '请问怎么预约？', comment_time: '2026-11-20 14:00:00', work_title: '装修流程介绍',
-        ai_dm: config?.generate_reply ? '看到你问怎么预约，你是想约量房，还是先聊聊要翻新的地方？' : '',
+        ai_dm: config?.generate_reply ? '您好，如果还打算翻新，可以先聊局部改造，家里用得顺手的地方就不用动了。您最想先改哪个房间？' : '',
         work_url: 'https://www.douyin.com/video/1234', user_profile_url: 'https://www.douyin.com/user/example',
         destination_names: ['销售群', '预约群'], sent_at: '2026-11-20T06:30:00+00:00',
       })) : [];

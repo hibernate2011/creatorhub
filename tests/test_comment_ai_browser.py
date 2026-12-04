@@ -102,7 +102,7 @@ def test_comment_ai_settings_selection_and_forward(ui, width, height):
     expect(history).to_be_visible()
     for text in ("请问怎么预约？", "示例客户", "北京", "91.0%", "装修 / 咨询", "2026-11-20 14:00:00"):
         expect(history).to_contain_text(text)
-    expect(history).to_contain_text("AI 私信：看到你问怎么预约，你是想约量房，还是先聊聊要翻新的地方？")
+    expect(history).to_contain_text("AI 私信：您好，如果还打算翻新，可以先聊局部改造，家里用得顺手的地方就不用动了。您最想先改哪个房间？")
     expect(history.locator("tbody tr")).to_have_count(1)
     expect(history.locator('td[data-label="渠道"] .meta-chip')).to_have_text(["销售群", "预约群"])
     expect(history.get_by_role("link", name="装修流程介绍")).to_have_attribute(
