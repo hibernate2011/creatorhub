@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, ConfigDict
-from sqlalchemy import and_, case, func, or_, update
+from sqlalchemy import and_, case, func, or_, tuple_, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import select
@@ -43,6 +43,7 @@ DM_MODEL = "google/gemini-3.8-flash"
 DM_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DM_BATCH_SIZE = 20
 MAX_DM_LENGTH = 120
+BEIJING_TZ = timezone(timedelta(hours=8))
 SETTING = "comment_ai_pipeline"
 MAX_NICKNAME_LENGTH = 256
 MAX_DELIVERY_ATTEMPTS = 3
@@ -64,6 +65,8 @@ COMMENT_ANALYSIS_RULES = (
     "不将其他评论作为该用户意向的证据。"
 )
 DM_PROMPT = """以负责初次接洽的客服口吻，为每位潜在客户写一条一对一的首次私信。客服能了解需求、介绍解决思路并继续沟通。收件人可能几天前留过言，也可能已经解决了问题。即使对方忘了那条评论，私信也要读得懂、回得上。
+comment_time 是评论发表时间，current_time 是生成私信的时间，均为北京时间。结合两者判断需求的时效性；时间未知或异常时不要猜测。私信正文不必提及具体日期或间隔。
+子评论的 parent_comment 是它所回复的父评论正文，只用于理解「这个」「我也想要」等指代。私信对象始终是当前 comment 的作者，不把父评论作者的经历、身份或需求当成对方的；父评论缺失时不要猜测。
 先在心里判断对方想办成什么事。以评论表达的意图为准，用作品信息理解行业和「这种工具」等指代。关注对方想获得的结果，例如节省哪项工作的时间。作品谈论的业务未必是对方要买的服务。昵称只在明确且相关时辅助判断，不凭昵称或地区猜身份，不提地区标签。
 开头先打招呼。用对方的语言，中文自然地以「您好」或「你好」开场，姓名和称谓都明确时可顺口称呼。
 问候后说清一个可讨论的解决方向和它对客户的用处。已知有对应服务时，可以简短说明团队能在哪个环节提供支持；服务信息不足时，就介绍一种适合该需求的做法。光说「我们有方案」太空泛。客服不承诺即时交付，不写「我先给您拟一版」「回我就发您」「现在安排老师」，也不要把未经确认的交付改成「稍后给您」。
@@ -357,8 +360,13 @@ def enqueue(session, rows, *, automatic=False):
         key = analysis_id(row)
         existing = session.get(CommentAnalysis, key) if row.comment_id else None
         region = (row.ip_label or "").strip()
+        parent_id = (row.reply_to or "").strip()
+        if parent_id in ("0", row.comment_id):
+            parent_id = ""
         work_url = row.work_url if row.platform in {"instagram", "twitter"} else ""
         if existing:
+            if not existing.reply_to and parent_id:
+                existing.reply_to = parent_id
             if not existing.comment_create_time and row.create_time:
                 existing.comment_create_time = row.create_time
             if not existing.ip_label and region:
@@ -381,7 +389,7 @@ def enqueue(session, rows, *, automatic=False):
                 work_titles[work_key] = find_work_title(session, *work_key)
             title = work_titles[work_key]
         item = CommentAnalysis(id=key, platform=row.platform, aweme_id=row.aweme_id,
-            comment_id=row.comment_id, watch_id=row.watch_id or 0, text=row.text,
+            comment_id=row.comment_id, watch_id=row.watch_id or 0, text=row.text, reply_to=parent_id,
             comment_create_time=row.create_time or 0,
             user_nickname=row.user_nickname, user_sec_uid=row.user_sec_uid,
             user_profile_url=row.user_profile_url, ip_label=region,
@@ -633,19 +641,20 @@ async def process_batch(load_douyin_title: DouyinTitleLoader | None = None):
     return True
 
 
+def _format_comment_time(timestamp: int) -> str:
+    if not timestamp or timestamp <= 0:
+        return "未知"
+    try:
+        return datetime.fromtimestamp(timestamp, BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return "未知"
+
+
 def lead_message_fields(row, watch: CommentWatch | None = None) -> dict:
     work_urls = {"douyin": "https://www.douyin.com/video/", "xhs": "https://www.xiaohongshu.com/explore/",
                  "kuaishou": "https://www.kuaishou.com/short-video/"}
     profile_urls = {"douyin": "https://www.douyin.com/user/", "xhs": "https://www.xiaohongshu.com/user/profile/",
                     "kuaishou": "https://www.kuaishou.com/profile/"}
-    comment_time = "未知"
-    try:
-        if row.comment_create_time > 0:
-            comment_time = datetime.fromtimestamp(
-                row.comment_create_time, timezone(timedelta(hours=8))
-            ).strftime("%Y-%m-%d %H:%M:%S")
-    except (OverflowError, OSError, ValueError):
-        pass
     group_name = watch.group_name if watch else ""
     tags = load_tags(watch.tags) if watch else []
     work_url = (work_urls[row.platform] + quote(row.aweme_id, safe="")
@@ -685,7 +694,7 @@ def lead_message_fields(row, watch: CommentWatch | None = None) -> dict:
         "user_nickname": row.user_nickname[:100],
         "ip_label": row.ip_label,
         "text": row.text[:1800],
-        "comment_time": comment_time,
+        "comment_time": _format_comment_time(row.comment_create_time),
         "work_title": clean_work_title(row.work_title, row.aweme_id)[:2000],
         "work_url": work_url,
         "user_profile_url": profile,
@@ -752,6 +761,34 @@ def _needs_dm():
     return or_(CommentAnalysis.reply_is_dm.is_(False), CommentAnalysis.reply_status == "")
 
 
+def _dm_parent_texts(session, analyses):
+    legacy_ids = [a.id for a in analyses.values() if a.reply_to is None]
+    if legacy_ids:
+        links = session.exec(select(CommentAnalysis.id, CommentRecord.reply_to)
+            .join(CommentRecord, analysis_join()).where(CommentAnalysis.id.in_(legacy_ids),
+                CommentRecord.reply_to.not_in(("", "0")), CommentRecord.reply_to != CommentRecord.comment_id)
+            .order_by(CommentRecord.id.desc()))
+        for key, parent_id in links:
+            if analyses[key].reply_to is None:
+                analyses[key].reply_to = parent_id
+
+    missing = {(a.reply_to, a.platform, a.aweme_id) for a in analyses.values() if a.aweme_id and a.reply_to}
+    texts = {}
+    # A parent may survive only in the analysis ledger after its source record was removed.
+    for model in (CommentRecord, CommentAnalysis):
+        if not missing:
+            break
+        rows = session.exec(select(model.comment_id, model.platform, model.aweme_id, model.text)
+            .where(tuple_(model.comment_id, model.platform, model.aweme_id).in_(missing),
+                   model.text != "").order_by(model.id.desc()))
+        for comment_id, platform, work_id, body in rows:
+            key = (comment_id, platform, work_id)
+            if key in missing and body.strip():
+                texts[key] = body.strip()[:4000]
+                missing.remove(key)
+    return texts
+
+
 def _claim_dm_batch(session, config, first):
     candidates = session.exec(select(CommentLeadDelivery, CommentAnalysis)
         .join(CommentAnalysis, CommentLeadDelivery.analysis_id == CommentAnalysis.id)
@@ -772,6 +809,7 @@ def _claim_dm_batch(session, config, first):
     claimed_at = datetime.utcnow()
     comments = []
     descriptions = {}
+    parent_texts = _dm_parent_texts(session, analyses)
     for analysis in analyses.values():
         claimed = session.execute(update(CommentAnalysis).where(
             CommentAnalysis.id == analysis.id, _needs_dm(),
@@ -783,22 +821,27 @@ def _claim_dm_batch(session, config, first):
         if work_key not in descriptions:
             descriptions[work_key] = _dm_work_description(session, analysis)
         description = descriptions[work_key]
-        comments.append({
+        comment = {
             "id": analysis.id, "platform": analysis.platform, "work_title": analysis.work_title[:1200],
             "work_description": description if description != analysis.work_title else "",
             "comment": analysis.text[:4000],
+            "comment_time": _format_comment_time(analysis.comment_create_time),
             "nickname": analysis.user_nickname[:MAX_NICKNAME_LENGTH], "region": analysis.ip_label[:100],
-        })
+        }
+        if analysis.reply_to:
+            comment["parent_comment"] = parent_texts.get((analysis.reply_to, *work_key))
+        comments.append(comment)
     return claimed_at, comments
 
 
 async def _request_dms(api_key, comments):
+    context = {"current_time": datetime.now(BEIJING_TZ).isoformat(timespec="seconds"), "comments": comments}
     payload = {
         "model": DM_MODEL,
         "max_tokens": 8192,
         "messages": [
             {"role": "system", "content": DM_PROMPT + f"\n每条私信最多 {MAX_DM_LENGTH} 个字符。"},
-            {"role": "user", "content": json.dumps({"comments": comments}, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
         ],
         "provider": {"require_parameters": True},
         "response_format": {"type": "json_schema", "json_schema": {

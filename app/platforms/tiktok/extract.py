@@ -124,11 +124,13 @@ def parse_tiktok_comment(raw: dict, parent_id: str = "") -> Optional[dict]:
     if not cid:
         return None
     user = raw.get("user") or raw.get("author") or {}
-    reply_to = str(_first(raw, "reply_id", "replyId", "reply_to", default="") or "")
-    if reply_to in {"0", cid}:
-        reply_to = ""
-    if not reply_to:
-        reply_to = str(parent_id or "")
+    reply_to = ""
+    for value in (_first(raw, "reply_to_reply_id", "replyToReplyId"),
+                  _first(raw, "reply_id", "replyId", "reply_to"), parent_id):
+        candidate = str(value or "").strip()
+        if candidate and candidate not in ("0", cid):
+            reply_to = candidate
+            break
     return {
         "comment_id": cid,
         "text": str(_first(raw, "text", "content", default="") or "").strip(),

@@ -418,6 +418,7 @@ class CommentAnalysis(SQLModel, table=True):
     comment_id: str = Field(index=True)
     watch_id: int = 0
     text: str = ""
+    reply_to: Optional[str] = None  # Older analysis snapshots can recover the parent ID from CommentRecord.
     comment_create_time: int = 0
     user_nickname: str = ""
     user_sec_uid: str = ""

@@ -42,11 +42,11 @@ class CommentAITests(unittest.TestCase):
         return ai.save_settings(ai.SettingsIn(**self.config))
 
     def add(self, comment_id="c1", work="w1", platform="douyin", watch_id=0, title="装修服务", enqueue=True,
-            *, text="多少钱？想预约", nickname="客户", ip_label=""):
+            *, text="多少钱？想预约", nickname="客户", ip_label="", reply_to=""):
         with db.get_session() as session:
             row = CommentRecord(comment_id=comment_id, aweme_id=work, platform=platform,
                                 watch_id=watch_id, work_title=title, text=text,
-                                user_nickname=nickname, ip_label=ip_label)
+                                user_nickname=nickname, ip_label=ip_label, reply_to=reply_to)
             session.add(row)
             if enqueue:
                 ai.enqueue(session, [row], automatic=True)
@@ -117,6 +117,9 @@ class CommentAITests(unittest.TestCase):
         self.assertTrue(self.save()["generate_reply"])
         first_id, first = self.add(comment_id="1", nickname="小林", ip_label="杭州", text="周六能上门吗？")
         second_id, second = self.add(comment_id="2", platform="xhs", title="全屋收纳", text="能先做厨房吗？")
+        self.add(comment_id="parent", platform="xhs", text="可以先分区整理", enqueue=False)
+        self.add(comment_id="parent", platform="douyin", text="另一个平台的评论", enqueue=False)
+        self.add(comment_id="parent", platform="xhs", work="w2", text="另一条作品的评论", enqueue=False)
         below_id, below = self.add(comment_id="3")
         _, not_selected = self.add(comment_id="4")
         self.analyze_all()
@@ -125,8 +128,11 @@ class CommentAITests(unittest.TestCase):
             legacy = session.get(CommentAnalysis, first)
             legacy.ai_reply = "可以在评论区聊聊装修需求。"
             legacy.reply_status = "done"
+            session.get(CommentRecord, first_id).create_time = 1700000000
             session.get(CommentAnalysis, below).confidence = .6
             session.get(CommentRecord, second_id).ip_label = "上海"
+            session.get(CommentRecord, second_id).reply_to = "parent"
+            session.get(CommentAnalysis, second).reply_to = None  # Pre-upgrade snapshot.
             session.add(ContentRecord(platform="douyin", target_id=0, aweme_id="w1", desc="旧房局部翻新与上门量房"))
             session.commit()
         drafts = {first: "您好，如果家里还打算翻新，可以先从最影响日常使用的房间改起，施工也好安排。您最想先改哪里？",
@@ -147,13 +153,17 @@ class CommentAITests(unittest.TestCase):
             self.assertIn("不复述旧问题", prompt)
             self.assertIn("每条一到两句", prompt)
             self.assertIn(f"每条私信最多 {ai.MAX_DM_LENGTH} 个字符", prompt)
-            comments = {item["id"]: item for item in json.loads(payload["messages"][1]["content"])["comments"]}
+            context = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(datetime.fromisoformat(context["current_time"]).utcoffset(), timedelta(hours=8))
+            comments = {item["id"]: item for item in context["comments"]}
             requests.append(comments)
             self.assertEqual(set(comments), set(drafts))
             self.assertEqual(comments[first], {"id": first, "platform": "douyin", "work_title": "装修服务",
                 "work_description": "旧房局部翻新与上门量房", "comment": "周六能上门吗？", "nickname": "小林",
-                "region": "杭州"})
+                "region": "杭州", "comment_time": "2023-11-15 06:13:20"})
             self.assertEqual(comments[second]["region"], "上海")
+            self.assertEqual(comments[second]["comment_time"], "未知")
+            self.assertEqual(comments[second]["parent_comment"], "可以先分区整理")
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
                 "private_messages": [{"id": key, "text": drafts[key]} for key in (second, first)]}, ensure_ascii=False)}}]})
 
@@ -173,6 +183,37 @@ class CommentAITests(unittest.TestCase):
             for key in (below, not_selected):
                 self.assertEqual(session.get(CommentAnalysis, key).reply_status, "")
         self.assertEqual(ai.list_deliveries("douyin")["items"][0]["ai_dm"], drafts[first])
+
+    def test_nested_comment_parsers_prefer_direct_parent(self):
+        from app.platforms.douyin.extract import parse_comment, parse_creator_comment
+        from app.platforms.tiktok.extract import parse_tiktok_comment
+
+        for parse in (parse_comment, parse_creator_comment, parse_tiktok_comment):
+            with self.subTest(parser=parse.__name__):
+                raw = {"cid": "child", "reply_id": "root", "reply_to_reply_id": "parent"}
+                self.assertEqual(parse(raw)["reply_to"], "parent")
+                self.assertEqual(parse({**raw, "reply_to_reply_id": "0"})["reply_to"], "root")
+                self.assertEqual(parse({"cid": "root", "reply_id": "0"})["reply_to"], "")
+
+    def test_dm_replies_use_immediate_parent_snapshot_and_allow_missing_parent(self):
+        self.config.update(generate_reply=True, auto_forward=False)
+        self.save()
+        self.add(comment_id="root", text="品牌咨询")
+        parent_id, _ = self.add(comment_id="parent", reply_to="root", text="我想了解律师个人品牌")
+        child_id, child = self.add(comment_id="child", reply_to="parent", text="我也想了解")
+        other_id, other = self.add(comment_id="other", reply_to="not-collected", text="这个呢？")
+        self.analyze_all()
+        asyncio.run(ai.forward(ai.SelectionIn(ids=[child_id, other_id])))
+        with db.get_session() as session:
+            for row_id in (parent_id, child_id):
+                session.delete(session.get(CommentRecord, row_id))
+            session.commit()
+        with patch.object(ai, "_request_dms", AsyncMock(return_value={})) as request:
+            asyncio.run(ai.process_delivery())
+        comments = {item["id"]: item for item in request.await_args.args[1]}
+        self.assertEqual(comments[child]["parent_comment"], "我想了解律师个人品牌")
+        self.assertEqual(comments[child]["comment"], "我也想了解")
+        self.assertIsNone(comments[other]["parent_comment"])
 
     def test_invalid_and_interrupted_dm_drafts_do_not_block_delivery(self):
         self.config["generate_reply"] = True
@@ -1061,6 +1102,7 @@ class CommentAITests(unittest.TestCase):
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN exclude_keywords"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN ip_label"))
             connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_is_dm"))
+            connection.execute(text("ALTER TABLE commentanalysis DROP COLUMN reply_to"))
             connection.execute(text("UPDATE commentanalysis SET ai_reply = '欢迎在评论区留言', reply_status = 'done'"))
         db._engine.dispose()
         db.init_db(str(Path(self.tmp.name) / "test.db"))
@@ -1069,6 +1111,7 @@ class CommentAITests(unittest.TestCase):
             analysis = session.get(CommentAnalysis, key)
             self.assertEqual((analysis.confidence, analysis.exclude_keywords, analysis.is_excluded), (.81, "[]", False))
             self.assertEqual(analysis.ip_label, "")
+            self.assertIsNone(analysis.reply_to)
             self.assertEqual((analysis.ai_reply, analysis.reply_status, analysis.reply_is_dm),
                              ("欢迎在评论区留言", "done", False))
             self.assertTrue(ai.settings(session)["generate_reply"])

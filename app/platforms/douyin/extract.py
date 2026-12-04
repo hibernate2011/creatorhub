@@ -133,6 +133,14 @@ def parse_aweme(item: dict, quality: str = "highest") -> Optional[Aweme]:
     return aw if aw.medias else None
 
 
+def _parent_comment_id(raw: dict, cid: str) -> str:
+    for field in ("reply_to_reply_id", "reply_id"):
+        parent = str(raw.get(field) or "").strip()
+        if parent and parent not in ("0", cid):
+            return parent
+    return ""
+
+
 def parse_comment(raw: dict) -> Optional[dict]:
     """解析一条评论 JSON。返回规范化 dict 或 None。"""
     cid = str(raw.get("cid") or "")
@@ -148,7 +156,7 @@ def parse_comment(raw: dict) -> Optional[dict]:
         "ip_label": _comment_ip_label(raw, user),
         "like_count": int(raw.get("digg_count") or 0),
         "create_time": int(raw.get("create_time") or 0),
-        "reply_to": str(raw.get("reply_id") or "") if raw.get("reply_id") not in (None, "0") else "",
+        "reply_to": _parent_comment_id(raw, cid),
     }
 
 
@@ -300,7 +308,7 @@ def parse_creator_comment(raw: dict) -> Optional[dict]:
                                  default=0) or 0),
         "create_time": int(_first(raw, "create_time", "createTime", "comment_time",
                                   default=0) or 0),
-        "reply_to": "",
+        "reply_to": _parent_comment_id(raw, cid),
     }
 
 
